@@ -17,6 +17,7 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 10000;
 const MEET_URL = (process.env.MEET_URL || "https://meet.google.com/noz-rrwp-gdw").trim();
+const BRIDGE_API_KEY = (process.env.BRIDGE_API_KEY || "").trim();
 
 const rawSupabaseUrl = (process.env.SUPABASE_URL || "").trim();
 const SUPABASE_URL = /^https?:\/\//i.test(rawSupabaseUrl)
@@ -38,30 +39,72 @@ if (!SUPABASE_SECRET_KEY) {
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_SECRET_KEY);
 
+function requireBridgeAuth(req, res, next) {
+  if (!BRIDGE_API_KEY) return next();
+  const auth = req.get("Authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (token !== BRIDGE_API_KEY) {
+    return res.status(401).json({ ok: false, error: "Unauthorized" });
+  }
+  return next();
+}
+
+const rateBuckets = new Map();
+function rateLimit(maxPerMinute) {
+  return (req, res, next) => {
+    const ip = req.ip || req.socket?.remoteAddress || "unknown";
+    const key = `${req.path}:${ip}`;
+    const now = Date.now();
+    const windowMs = 60_000;
+
+    const entry = rateBuckets.get(key) || { count: 0, resetAt: now + windowMs };
+    if (now > entry.resetAt) {
+      entry.count = 0;
+      entry.resetAt = now + windowMs;
+    }
+    entry.count += 1;
+    rateBuckets.set(key, entry);
+
+    if (entry.count > maxPerMinute) {
+      return res.status(429).json({
+        ok: false,
+        error: "Too many requests. Please wait a minute and try again.",
+      });
+    }
+    return next();
+  };
+}
+
 app.get("/health", (req, res) => {
   res.json({
     ok: true,
     meetUrl: MEET_URL,
     hasGeminiKey: Boolean(GEMINI_API_KEY),
     geminiModel: GEMINI_MODEL,
+    authEnabled: Boolean(BRIDGE_API_KEY),
+    verifyField: "application_ref",
   });
 });
 
-app.post("/verify-applicant", async (req, res) => {
+app.post("/verify-applicant", requireBridgeAuth, rateLimit(30), async (req, res) => {
   try {
     const application_id = String(req.body?.application_id || "").trim();
-    const verification_code = String(req.body?.verification_code || "").trim();
+    const verification_code = String(
+      req.body?.verification_code || req.body?.application_ref || ""
+    ).trim();
 
     if (!application_id || !verification_code) {
       return res.status(400).json({
         ok: false,
-        error: "application_id and verification_code are required",
+        error: "application_id and verification_code (application_ref) are required",
       });
     }
 
     const { data, error } = await supabase
       .from("niis_applications")
-      .select("id, status, biometric_number, locked_by_admin")
+      .select(
+        "id, application_ref, status, current_step, biometric_number, locked_by_admin, admin_lock_reason, recheck_required, needs_physical_agent"
+      )
       .eq("id", application_id)
       .single();
 
@@ -73,6 +116,14 @@ app.post("/verify-applicant", async (req, res) => {
       });
     }
 
+    const expectedRef = String(data.application_ref || "").trim().toLowerCase();
+    if (!expectedRef || expectedRef !== verification_code.toLowerCase()) {
+      return res.status(403).json({
+        ok: false,
+        error: "Verification code does not match application_ref",
+      });
+    }
+
     const skipBiometric = Boolean(data.biometric_number);
 
     return res.json({
@@ -80,14 +131,24 @@ app.post("/verify-applicant", async (req, res) => {
       verified: true,
       meetUrl: MEET_URL,
       skipBiometric,
-      application: data,
+      application: {
+        id: data.id,
+        application_ref: data.application_ref,
+        status: data.status,
+        current_step: data.current_step,
+        biometric_number: data.biometric_number,
+        locked_by_admin: data.locked_by_admin,
+        admin_lock_reason: data.admin_lock_reason,
+        recheck_required: data.recheck_required,
+        needs_physical_agent: data.needs_physical_agent,
+      },
     });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
   }
 });
 
-app.post("/ask-ai", async (req, res) => {
+app.post("/ask-ai", requireBridgeAuth, rateLimit(20), async (req, res) => {
   try {
     const application_id = req.body?.application_id
       ? String(req.body.application_id).trim()
@@ -107,7 +168,9 @@ app.post("/ask-ai", async (req, res) => {
     if (application_id) {
       const { data: appRow, error: appErr } = await supabase
         .from("niis_applications")
-        .select("id, status, locked_by_admin")
+        .select(
+          "id, application_ref, status, current_step, biometric_number, locked_by_admin, admin_lock_reason, recheck_required, needs_physical_agent"
+        )
         .eq("id", application_id)
         .single();
 
@@ -168,7 +231,7 @@ app.post("/ask-ai", async (req, res) => {
   }
 });
 
-app.post("/queue-note", async (req, res) => {
+app.post("/queue-note", requireBridgeAuth, rateLimit(15), async (req, res) => {
   try {
     const application_id = String(req.body?.application_id || "").trim();
     const {
