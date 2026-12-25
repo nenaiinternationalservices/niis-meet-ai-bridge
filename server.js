@@ -30,7 +30,7 @@ const SUPABASE_SECRET_KEY = (
 ).trim();
 
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
 
 if (!SUPABASE_SECRET_KEY) {
   console.warn("Warning: SUPABASE_SECRET_KEY is not set.");
