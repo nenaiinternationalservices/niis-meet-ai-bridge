@@ -1,60 +1,131 @@
-const http = require("http");
+const express = require("express");
 const { createClient } = require("@supabase/supabase-js");
 
-const PORT = process.env.PORT || 3000;
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
-const MEET_URL = process.env.MEET_URL || "";
+const app = express();
+app.use(express.json());
 
-if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) {
-  console.error("Missing SUPABASE_URL or SUPABASE_SECRET_KEY");
-  process.exit(1);
+const PORT = process.env.PORT || 10000;
+const MEET_URL = (process.env.MEET_URL || "https://meet.google.com/noz-rrwp-gdw").trim();
+
+const rawSupabaseUrl = (process.env.SUPABASE_URL || "").trim();
+const SUPABASE_URL = /^https?:\/\//i.test(rawSupabaseUrl)
+  ? rawSupabaseUrl
+  : "https://esiseqtolvsiqtpwijbk.supabase.co";
+
+const SUPABASE_SECRET_KEY = (
+  process.env.SUPABASE_SECRET_KEY ||
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  ""
+).trim();
+
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
+
+if (!SUPABASE_SECRET_KEY) {
+  console.warn("Warning: SUPABASE_SECRET_KEY is not set.");
 }
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_SECRET_KEY);
 
-const server = http.createServer(async (req, res) => {
-  if (req.url === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    return res.end(JSON.stringify({ ok: true, meetUrl: MEET_URL }));
-  }
-
-  if (req.method === "POST" && req.url === "/queue-note") {
-    let body = "";
-    req.on("data", (chunk) => (body += chunk));
-    req.on("end", async () => {
-      try {
-        const { application_id, note, source = "meet_ai" } = JSON.parse(body || "{}");
-        if (!application_id || !note) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          return res.end(JSON.stringify({ error: "application_id and note are required" }));
-        }
-
-        const { data, error } = await supabase
-          .from("niis_ai_check_queue")
-          .insert([{ application_id, note, source, status: "pending" }])
-          .select()
-          .single();
-
-        if (error) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          return res.end(JSON.stringify({ error: error.message }));
-        }
-
-        res.writeHead(200, { "Content-Type": "application/json" });
-        return res.end(JSON.stringify({ queued: true, row: data }));
-      } catch (err) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        return res.end(JSON.stringify({ error: "Invalid JSON payload" }));
-      }
-    });
-    return;
-  }
-
-  res.writeHead(404, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ error: "Not found" }));
+app.get("/health", (req, res) => {
+  res.json({
+    ok: true,
+    meetUrl: MEET_URL,
+    hasGeminiKey: Boolean(GEMINI_API_KEY),
+  });
 });
 
-server.listen(PORT, () => {
+app.post("/verify-applicant", async (req, res) => {
+  try {
+    const { application_id, verification_code } = req.body || {};
+
+    if (!application_id || !verification_code) {
+      return res.status(400).json({
+        ok: false,
+        error: "application_id and verification_code are required",
+      });
+    }
+
+    const { data, error } = await supabase
+      .from("niis_applications")
+      .select("id, status, step, biometric_number, locked_by_admin")
+      .eq("id", application_id)
+      .single();
+
+    if (error || !data) {
+      return res.status(404).json({ ok: false, error: "Application not found" });
+    }
+
+    const skipBiometric = Boolean(data.biometric_number);
+
+    return res.json({
+      ok: true,
+      verified: true,
+      meetUrl: MEET_URL,
+      skipBiometric,
+      application: data,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post("/queue-note", async (req, res) => {
+  try {
+    const {
+      application_id,
+      trigger_source = "meet_ai",
+      previous_status = null,
+      claimed_status = null,
+      previous_step = null,
+      claimed_step = null,
+      status = "pending",
+    } = req.body || {};
+
+    if (!application_id) {
+      return res.status(400).json({ ok: false, error: "application_id is required" });
+    }
+
+    const { data: appRow, error: appErr } = await supabase
+      .from("niis_applications")
+      .select("id, locked_by_admin")
+      .eq("id", application_id)
+      .single();
+
+    if (appErr || !appRow) {
+      return res.status(404).json({ ok: false, error: "Application not found" });
+    }
+
+    if (appRow.locked_by_admin) {
+      return res.status(423).json({
+        ok: false,
+        error: "Application is locked by admin",
+      });
+    }
+
+    const { data, error } = await supabase
+      .from("niis_ai_check_queue")
+      .insert({
+        application_id,
+        trigger_source,
+        previous_status,
+        claimed_status,
+        previous_step,
+        claimed_step,
+        status,
+      })
+      .select()
+      .single();
+
+    if (error) {
+      return res.status(500).json({ ok: false, error: error.message });
+    }
+
+    return res.status(200).json({ ok: true, queued: true, row: data });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.listen(PORT, () => {
   console.log(`NIIS bridge listening on port ${PORT}`);
 });
