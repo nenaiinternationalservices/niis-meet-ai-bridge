@@ -49,7 +49,8 @@ app.get("/health", (req, res) => {
 
 app.post("/verify-applicant", async (req, res) => {
   try {
-    const { application_id, verification_code } = req.body || {};
+    const application_id = String(req.body?.application_id || "").trim();
+    const verification_code = String(req.body?.verification_code || "").trim();
 
     if (!application_id || !verification_code) {
       return res.status(400).json({
@@ -60,12 +61,16 @@ app.post("/verify-applicant", async (req, res) => {
 
     const { data, error } = await supabase
       .from("niis_applications")
-      .select("id, status, step, biometric_number, locked_by_admin")
+      .select("id, status, biometric_number, locked_by_admin")
       .eq("id", application_id)
       .single();
 
     if (error || !data) {
-      return res.status(404).json({ ok: false, error: "Application not found" });
+      return res.status(404).json({
+        ok: false,
+        error: "Application not found",
+        details: error?.message || null,
+      });
     }
 
     const skipBiometric = Boolean(data.biometric_number);
@@ -84,9 +89,13 @@ app.post("/verify-applicant", async (req, res) => {
 
 app.post("/ask-ai", async (req, res) => {
   try {
-    const { application_id, question, context } = req.body || {};
+    const application_id = req.body?.application_id
+      ? String(req.body.application_id).trim()
+      : null;
+    const question = String(req.body?.question || "").trim();
+    const context = req.body?.context || null;
 
-    if (!question || !String(question).trim()) {
+    if (!question) {
       return res.status(400).json({ ok: false, error: "question is required" });
     }
 
@@ -117,8 +126,8 @@ app.post("/ask-ai", async (req, res) => {
 
     const userPrompt = JSON.stringify({
       application: appSummary,
-      context: context || null,
-      question: String(question).trim(),
+      context,
+      question,
     });
 
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -150,7 +159,7 @@ app.post("/ask-ai", async (req, res) => {
 
     return res.json({
       ok: true,
-      application_id: application_id || null,
+      application_id,
       locked_by_admin: appSummary ? Boolean(appSummary.locked_by_admin) : null,
       answer,
     });
@@ -161,8 +170,8 @@ app.post("/ask-ai", async (req, res) => {
 
 app.post("/queue-note", async (req, res) => {
   try {
+    const application_id = String(req.body?.application_id || "").trim();
     const {
-      application_id,
       trigger_source = "meet_ai",
       previous_status = null,
       claimed_status = null,
