@@ -2,6 +2,17 @@ const express = require("express");
 const { createClient } = require("@supabase/supabase-js");
 
 const app = express();
+
+app.use((req, res, next) => {
+  res.header("Access-Control-Allow-Origin", "*");
+  res.header("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  res.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(204);
+  }
+  next();
+});
+
 app.use(express.json());
 
 const PORT = process.env.PORT || 10000;
@@ -19,6 +30,7 @@ const SUPABASE_SECRET_KEY = (
 ).trim();
 
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
 
 if (!SUPABASE_SECRET_KEY) {
   console.warn("Warning: SUPABASE_SECRET_KEY is not set.");
@@ -31,6 +43,7 @@ app.get("/health", (req, res) => {
     ok: true,
     meetUrl: MEET_URL,
     hasGeminiKey: Boolean(GEMINI_API_KEY),
+    geminiModel: GEMINI_MODEL,
   });
 });
 
@@ -63,6 +76,83 @@ app.post("/verify-applicant", async (req, res) => {
       meetUrl: MEET_URL,
       skipBiometric,
       application: data,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post("/ask-ai", async (req, res) => {
+  try {
+    const { application_id, question, context } = req.body || {};
+
+    if (!question || !String(question).trim()) {
+      return res.status(400).json({ ok: false, error: "question is required" });
+    }
+
+    if (!GEMINI_API_KEY) {
+      return res.status(500).json({ ok: false, error: "GEMINI_API_KEY is not configured" });
+    }
+
+    let appSummary = null;
+    if (application_id) {
+      const { data: appRow, error: appErr } = await supabase
+        .from("niis_applications")
+        .select("id, status, locked_by_admin")
+        .eq("id", application_id)
+        .single();
+
+      if (appErr || !appRow) {
+        return res.status(404).json({ ok: false, error: "Application not found" });
+      }
+      appSummary = appRow;
+    }
+
+    const systemPrompt = [
+      "You are the NIIS Virtual Helpdesk and interview assistant.",
+      "Give clear, concise, factual answers.",
+      "Never claim you changed an application status, unlocked an admin lock, or queued a review unless explicitly told so.",
+      "If asked about account locks or status overrides, tell the applicant an admin must review it.",
+    ].join(" ");
+
+    const userPrompt = JSON.stringify({
+      application: appSummary,
+      context: context || null,
+      question: String(question).trim(),
+    });
+
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      GEMINI_MODEL
+    )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+
+    const geminiRes = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+      }),
+    });
+
+    const geminiJson = await geminiRes.json();
+    if (!geminiRes.ok) {
+      return res.status(502).json({
+        ok: false,
+        error: geminiJson?.error?.message || "Gemini request failed",
+      });
+    }
+
+    const answer =
+      geminiJson?.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text || "")
+        .join("")
+        .trim() || "";
+
+    return res.json({
+      ok: true,
+      application_id: application_id || null,
+      locked_by_admin: appSummary ? Boolean(appSummary.locked_by_admin) : null,
+      answer,
     });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
