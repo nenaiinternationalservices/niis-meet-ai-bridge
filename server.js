@@ -1,313 +1,458 @@
-const express = require("express");
-const { createClient } = require("@supabase/supabase-js");
+import "dotenv/config";
+import crypto from "node:crypto";
+import express from "express";
+import cors from "cors";
+import { createClient } from "@supabase/supabase-js";
+import { GoogleGenAI } from "@google/genai";
 
 const app = express();
-
-app.use((req, res, next) => {
-  res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  if (req.method === "OPTIONS") {
-    return res.sendStatus(204);
-  }
-  next();
-});
-
-app.use(express.json());
-
 const PORT = process.env.PORT || 10000;
-const MEET_URL = (process.env.MEET_URL || "https://meet.google.com/noz-rrwp-gdw").trim();
-const BRIDGE_API_KEY = (process.env.BRIDGE_API_KEY || "").trim();
 
-const rawSupabaseUrl = (process.env.SUPABASE_URL || "").trim();
-const SUPABASE_URL = /^https?:\/\//i.test(rawSupabaseUrl)
-  ? rawSupabaseUrl
-  : "https://esiseqtolvsiqtpwijbk.supabase.co";
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_KEY =
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const BRIDGE_API_KEY = process.env.BRIDGE_API_KEY || "";
+const SHARED_MEET_URL =
+  process.env.MEET_URL || "https://meet.google.com/noz-rrwp-gdw";
 
-const SUPABASE_SECRET_KEY = (
-  process.env.SUPABASE_SECRET_KEY ||
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  ""
-).trim();
-
-const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
-
-if (!SUPABASE_SECRET_KEY) {
-  console.warn("Warning: SUPABASE_SECRET_KEY is not set.");
+if (!SUPABASE_URL || !SUPABASE_KEY) {
+  console.error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
+  process.exit(1);
 }
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_SECRET_KEY);
+const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+const ai = GEMINI_API_KEY ? new GoogleGenAI({ apiKey: GEMINI_API_KEY }) : null;
 
-function requireBridgeAuth(req, res, next) {
-  if (!BRIDGE_API_KEY) return next();
-  const auth = req.get("Authorization") || "";
-  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  if (token !== BRIDGE_API_KEY) {
-    return res.status(401).json({ ok: false, error: "Unauthorized" });
+app.use(cors({ origin: true }));
+app.use(express.json({ limit: "1mb" }));
+
+// Optional API key check (skip /health so Render health checks pass)
+app.use((req, res, next) => {
+  if (req.path === "/health" || !BRIDGE_API_KEY) return next();
+  const provided = req.header("x-bridge-key") || req.header("authorization")?.replace(/^Bearer\s+/i, "");
+  if (provided !== BRIDGE_API_KEY) {
+    return res.status(401).json({ ok: false, error: "Unauthorized bridge key." });
   }
   return next();
+});
+
+const APP_SELECT_FIELDS = `
+  id, application_ref, status, current_step, full_name, email_id,
+  nationality, citizenship, dob, date_of_birth, address,
+  application_details, why_applying, time_duration,
+  passport_number, passport_expiry, passport_expiry_date, name_on_passport,
+  biometric_number, recheck_required, recheck_reason,
+  needs_physical_agent, physical_reason,
+  locked_by_admin, admin_lock_reason,
+  interview_status, interview_completed_at, interview_match_score
+`;
+
+async function loadApplicant({ application_id, verification_code }) {
+  let query = supabase.from("niis_applications").select(APP_SELECT_FIELDS);
+  if (application_id) {
+    query = query.eq("id", String(application_id).trim());
+  } else if (verification_code) {
+    query = query.eq("application_ref", String(verification_code).trim());
+  } else {
+    return { error: "Provide application_id or verification_code.", status: 400 };
+  }
+
+  const { data, error } = await query.single();
+  if (error || !data) {
+    return { error: "Application not found.", status: 404 };
+  }
+
+  let matchedBy = application_id ? "id" : "application_ref";
+  if (verification_code) {
+    const code = String(verification_code).trim().toUpperCase();
+    const matchesRef = (data.application_ref || "").toUpperCase() === code;
+    const matchesPassport = (data.passport_number || "").toUpperCase() === code;
+    const matchesEmail = (data.email_id || "").toUpperCase() === code;
+    if (!matchesRef && !matchesPassport && !matchesEmail) {
+      return { error: "Verification code did not match.", status: 403 };
+    }
+    matchedBy = matchesRef ? "application_ref" : matchesPassport ? "passport_number" : "email_id";
+  }
+
+  return { appRow: data, matchedBy };
 }
 
-const rateBuckets = new Map();
-function rateLimit(maxPerMinute) {
-  return (req, res, next) => {
-    const ip = req.ip || req.socket?.remoteAddress || "unknown";
-    const key = `${req.path}:${ip}`;
-    const now = Date.now();
-    const windowMs = 60_000;
-
-    const entry = rateBuckets.get(key) || { count: 0, resetAt: now + windowMs };
-    if (now > entry.resetAt) {
-      entry.count = 0;
-      entry.resetAt = now + windowMs;
-    }
-    entry.count += 1;
-    rateBuckets.set(key, entry);
-
-    if (entry.count > maxPerMinute) {
-      return res.status(429).json({
-        ok: false,
-        error: "Too many requests. Please wait a minute and try again.",
-      });
-    }
-    return next();
-  };
+function normalizeDate(val) {
+  if (!val) return "";
+  return String(val).slice(0, 10).trim();
 }
 
-app.get("/health", (req, res) => {
+app.get("/health", (_req, res) => {
   res.json({
     ok: true,
-    meetUrl: MEET_URL,
-    hasGeminiKey: Boolean(GEMINI_API_KEY),
-    geminiModel: GEMINI_MODEL,
-    authEnabled: Boolean(BRIDGE_API_KEY),
-    verifyField: "application_ref (fallback: passport_number / email_id)",
+    service: "niis-bridge",
+    sharedMeetUrl: SHARED_MEET_URL,
+    geminiConfigured: Boolean(ai),
   });
 });
 
-app.post("/verify-applicant", requireBridgeAuth, rateLimit(30), async (req, res) => {
+app.post("/verify-applicant", async (req, res) => {
   try {
-    const application_id = String(req.body?.application_id || "").trim();
-    const verification_code = String(
-      req.body?.verification_code || req.body?.application_ref || ""
-    ).trim();
+    const { application_id, verification_code } = req.body || {};
+    const result = await loadApplicant({ application_id, verification_code });
+    if (result.error) {
+      return res.status(result.status).json({ ok: false, error: result.error });
+    }
 
-    if (!application_id || !verification_code) {
-      return res.status(400).json({
+    const appRow = result.appRow;
+    if (appRow.locked_by_admin) {
+      return res.status(423).json({
         ok: false,
-        error: "application_id and verification_code are required",
+        locked_by_admin: true,
+        admin_lock_reason: appRow.admin_lock_reason || "Locked by admin",
+        error: "Application is locked by admin.",
       });
     }
-
-    const { data, error } = await supabase
-      .from("niis_applications")
-      .select(
-        "id, application_ref, passport_number, email_id, status, current_step, biometric_number, locked_by_admin, admin_lock_reason, recheck_required, needs_physical_agent"
-      )
-      .eq("id", application_id)
-      .single();
-
-    if (error || !data) {
-      return res.status(404).json({
-        ok: false,
-        error: "Application not found",
-        details: error?.message || null,
-      });
-    }
-
-    const codeLower = verification_code.toLowerCase();
-    const expectedRef = String(data.application_ref || "").trim().toLowerCase();
-    const expectedPassport = String(data.passport_number || "").trim().toLowerCase();
-    const expectedEmail = String(data.email_id || "").trim().toLowerCase();
-
-    let verified = false;
-    let matchedBy = null;
-
-    if (expectedRef) {
-      verified = codeLower === expectedRef;
-      if (verified) matchedBy = "application_ref";
-    } else {
-      if (expectedPassport && codeLower === expectedPassport) {
-        verified = true;
-        matchedBy = "passport_number";
-      } else if (expectedEmail && codeLower === expectedEmail) {
-        verified = true;
-        matchedBy = "email_id";
-      }
-    }
-
-    if (!verified) {
-      return res.status(403).json({
-        ok: false,
-        error: expectedRef
-          ? "Verification code does not match application_ref"
-          : "application_ref is not set; enter matching passport_number or email_id",
-      });
-    }
-
-    const skipBiometric = Boolean(data.biometric_number);
 
     return res.json({
       ok: true,
-      verified: true,
-      matchedBy,
-      meetUrl: MEET_URL,
-      skipBiometric,
-      application: {
-        id: data.id,
-        application_ref: data.application_ref,
-        status: data.status,
-        current_step: data.current_step,
-        biometric_number: data.biometric_number,
-        locked_by_admin: data.locked_by_admin,
-        admin_lock_reason: data.admin_lock_reason,
-        recheck_required: data.recheck_required,
-        needs_physical_agent: data.needs_physical_agent,
-      },
+      matchedBy: result.matchedBy,
+      skipBiometric: Boolean(appRow.biometric_number),
+      alreadyPassed: appRow.interview_status === "passed",
+      meetUrl: SHARED_MEET_URL,
+      application: appRow,
     });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message });
+    console.error("verify-applicant error:", err);
+    return res.status(500).json({ ok: false, error: "Verification failed." });
   }
 });
 
-app.post("/ask-ai", requireBridgeAuth, rateLimit(20), async (req, res) => {
+app.post("/ask-ai", async (req, res) => {
   try {
-    const application_id = req.body?.application_id
-      ? String(req.body.application_id).trim()
-      : null;
-    const question = String(req.body?.question || "").trim();
-    const context = req.body?.context || null;
-
-    if (!question) {
-      return res.status(400).json({ ok: false, error: "question is required" });
+    const { application_id, verification_code, question } = req.body || {};
+    if (!question || !String(question).trim()) {
+      return res.status(400).json({ ok: false, error: "Question is required." });
     }
 
-    if (!GEMINI_API_KEY) {
-      return res.status(500).json({ ok: false, error: "GEMINI_API_KEY is not configured" });
+    const result = await loadApplicant({ application_id, verification_code });
+    if (result.error) {
+      return res.status(result.status).json({ ok: false, error: result.error });
     }
 
-    let appSummary = null;
-    if (application_id) {
-      const { data: appRow, error: appErr } = await supabase
-        .from("niis_applications")
-        .select(
-          "id, application_ref, status, current_step, biometric_number, locked_by_admin, admin_lock_reason, recheck_required, needs_physical_agent"
-        )
-        .eq("id", application_id)
-        .single();
-
-      if (appErr || !appRow) {
-        return res.status(404).json({ ok: false, error: "Application not found" });
-      }
-      appSummary = appRow;
-    }
-
-    const systemPrompt = [
-      "You are the NIIS Virtual Helpdesk and interview assistant.",
-      "Give clear, concise, factual answers.",
-      "Never claim you changed an application status, unlocked an admin lock, or queued a review unless explicitly told so.",
-      "If asked about account locks or status overrides, tell the applicant an admin must review it.",
-    ].join(" ");
-
-    const userPrompt = JSON.stringify({
-      application: appSummary,
-      context,
-      question,
-    });
-
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      GEMINI_MODEL
-    )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-
-    const geminiRes = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-      }),
-    });
-
-    const geminiJson = await geminiRes.json();
-    if (!geminiRes.ok) {
-      return res.status(502).json({
+    const appRow = result.appRow;
+    if (appRow.locked_by_admin) {
+      return res.status(423).json({
         ok: false,
-        error: geminiJson?.error?.message || "Gemini request failed",
+        locked_by_admin: true,
+        admin_lock_reason: appRow.admin_lock_reason || "Locked by admin",
+        error: "Application is locked by admin.",
       });
     }
 
-    const answer =
-      geminiJson?.candidates?.[0]?.content?.parts
-        ?.map((p) => p.text || "")
-        .join("")
-        .trim() || "";
+    if (!ai) {
+      return res.status(500).json({ ok: false, error: "GEMINI_API_KEY not configured." });
+    }
+
+    const prompt = [
+      "You are the NIIS helpdesk assistant. Answer clearly, briefly, and accurately.",
+      "Do not invent approvals or claim you unlocked admin locks.",
+      `Applicant snapshot: ${JSON.stringify({
+        application_ref: appRow.application_ref,
+        status: appRow.status,
+        current_step: appRow.current_step,
+        interview_status: appRow.interview_status,
+        skipBiometric: Boolean(appRow.biometric_number),
+        recheck_required: appRow.recheck_required,
+        needs_physical_agent: appRow.needs_physical_agent,
+      })}`,
+      `Question: ${String(question).trim()}`,
+    ].join("\n");
+
+    const response = await ai.models.generateContent({
+      model: "gemini-3.5-flash-lite",
+      contents: prompt,
+    });
 
     return res.json({
       ok: true,
-      application_id,
-      locked_by_admin: appSummary ? Boolean(appSummary.locked_by_admin) : null,
-      answer,
+      answer: response.text || "No answer generated.",
     });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message });
+    console.error("ask-ai error:", err);
+    return res.status(500).json({ ok: false, error: "AI request failed." });
   }
 });
 
-app.post("/queue-note", requireBridgeAuth, rateLimit(15), async (req, res) => {
+app.post("/queue-note", async (req, res) => {
   try {
-    const application_id = String(req.body?.application_id || "").trim();
     const {
-      trigger_source = "meet_ai",
+      application_id,
+      trigger_source = "bridge_queue_note",
       previous_status = null,
-      claimed_status = null,
+      claimed_status = "review_requested",
       previous_step = null,
       claimed_step = null,
       status = "pending",
     } = req.body || {};
 
     if (!application_id) {
-      return res.status(400).json({ ok: false, error: "application_id is required" });
+      return res.status(400).json({ ok: false, error: "application_id is required." });
     }
 
-    const { data: appRow, error: appErr } = await supabase
-      .from("niis_applications")
-      .select("id, locked_by_admin")
-      .eq("id", application_id)
-      .single();
-
-    if (appErr || !appRow) {
-      return res.status(404).json({ ok: false, error: "Application not found" });
+    const result = await loadApplicant({ application_id });
+    if (result.error) {
+      return res.status(result.status).json({ ok: false, error: result.error });
     }
 
+    const appRow = result.appRow;
     if (appRow.locked_by_admin) {
       return res.status(423).json({
         ok: false,
-        error: "Application is locked by admin",
+        locked_by_admin: true,
+        admin_lock_reason: appRow.admin_lock_reason || "Locked by admin",
+        error: "Application is locked by admin. Cannot queue update.",
       });
     }
 
     const { data, error } = await supabase
       .from("niis_ai_check_queue")
       .insert({
-        application_id,
+        application_id: appRow.id,
         trigger_source,
-        previous_status,
+        previous_status: previous_status ?? appRow.status,
         claimed_status,
-        previous_step,
-        claimed_step,
+        previous_step: previous_step ?? appRow.current_step,
+        claimed_step: claimed_step ?? appRow.current_step,
         status,
       })
-      .select()
+      .select("*")
       .single();
 
     if (error) {
-      return res.status(500).json({ ok: false, error: error.message });
+      console.error("queue-note insert error:", error);
+      return res.status(500).json({ ok: false, error: "Failed to queue note." });
     }
 
-    return res.status(200).json({ ok: true, queued: true, row: data });
+    return res.json({ ok: true, row: data });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message });
+    console.error("queue-note error:", err);
+    return res.status(500).json({ ok: false, error: "Queue note failed." });
+  }
+});
+
+app.post("/call/session-start", async (req, res) => {
+  try {
+    const {
+      application_id,
+      verification_code,
+      claimed_intent = "unknown",
+    } = req.body || {};
+
+    const result = await loadApplicant({ application_id, verification_code });
+    if (result.error) {
+      return res.status(result.status).json({ ok: false, error: result.error });
+    }
+
+    const appRow = result.appRow;
+    if (appRow.locked_by_admin) {
+      return res.status(423).json({
+        ok: false,
+        locked_by_admin: true,
+        admin_lock_reason: appRow.admin_lock_reason || "Locked by admin",
+        error: "Application is locked by admin. Call blocked.",
+      });
+    }
+
+    const alreadyPassed = appRow.interview_status === "passed";
+    if (claimed_intent === "interview" && alreadyPassed) {
+      return res.json({
+        ok: true,
+        alreadyPassed: true,
+        interview_status: "passed",
+        interview_completed_at: appRow.interview_completed_at,
+        meetUrl: SHARED_MEET_URL,
+        greeting: `Hey ${appRow.full_name || "there"}! Your interview is already PASSED, so no retake is needed. Want to ask a question about your application or services instead?`,
+      });
+    }
+
+    const tokenHash = crypto
+      .createHash("sha256")
+      .update(`${appRow.id}:${Date.now()}:${crypto.randomUUID()}`)
+      .digest("hex");
+
+    const { data: sessionRow } = await supabase
+      .from("niis_interview_sessions")
+      .insert({
+        application_id: appRow.id,
+        token_hash: tokenHash,
+        mode: claimed_intent === "application_qa" ? "qa" : "interview",
+        status: "active",
+        meet_url: SHARED_MEET_URL,
+      })
+      .select("id, mode, status")
+      .single();
+
+    const dobCanonical = normalizeDate(appRow.date_of_birth || appRow.dob);
+    const expiryCanonical = normalizeDate(appRow.passport_expiry_date || appRow.passport_expiry);
+
+    const systemPrompt = [
+      "You are the NIIS single-link voice interviewer and helpdesk host.",
+      "Tone: loud, crisp, warm, cool and slightly funny, never sloppy or rude. Short sentences.",
+      "First ask what they came for (interview, questions about application, or something else).",
+      "Verify full name, DOB, citizenship, and application_ref before sharing private details.",
+      "In interview mode, ask application questions (passport, dates, purpose, duration) plus extra probing checks to catch mismatches.",
+      "Never unlock admin locks or self-approve.",
+      `Context: ${JSON.stringify({
+        application_ref: appRow.application_ref,
+        status: appRow.status,
+        current_step: appRow.current_step,
+        interview_status: appRow.interview_status,
+        citizenship: appRow.citizenship,
+        dob: dobCanonical,
+        passport_expiry: expiryCanonical,
+        recheck_required: appRow.recheck_required,
+        needs_physical_agent: appRow.needs_physical_agent,
+      })}`,
+    ].join("\n");
+
+    return res.json({
+      ok: true,
+      sessionId: sessionRow?.id || null,
+      meetUrl: SHARED_MEET_URL,
+      alreadyPassed,
+      skipBiometric: Boolean(appRow.biometric_number),
+      voiceConfig: { speakingRate: 1.0, volumeGainDb: 4.0, style: "clear_friendly" },
+      systemPrompt,
+      greeting:
+        "Hey! Welcome to NIIS—loud and clear. Are you here for your interview, questions about your application, or something else? Start with your full name, date of birth, citizenship, and application reference.",
+    });
+  } catch (err) {
+    console.error("call/session-start error:", err);
+    return res.status(500).json({ ok: false, error: "Failed to start call session." });
+  }
+});
+
+app.post("/call/complete", async (req, res) => {
+  try {
+    const {
+      application_id,
+      session_id = null,
+      mode = "interview",
+      spoken_answers = {},
+      transcript_ref = null,
+      summary = "",
+      force_review = false,
+    } = req.body || {};
+
+    const result = await loadApplicant({ application_id });
+    if (result.error) {
+      return res.status(result.status).json({ ok: false, error: result.error });
+    }
+
+    const appRow = result.appRow;
+    if (appRow.locked_by_admin) {
+      return res.status(423).json({
+        ok: false,
+        locked_by_admin: true,
+        admin_lock_reason: appRow.admin_lock_reason || "Locked by admin",
+        error: "Application is locked by admin. Cannot save call result.",
+      });
+    }
+
+    const dbName = (appRow.full_name || "").trim().toLowerCase();
+    const spokenName = (spoken_answers.full_name || "").trim().toLowerCase();
+    const dbRef = (appRow.application_ref || "").trim().toUpperCase();
+    const spokenRef = (spoken_answers.application_ref || "").trim().toUpperCase();
+    const dbCitizenship = (appRow.citizenship || appRow.nationality || "").trim().toLowerCase();
+    const spokenCitizenship = (spoken_answers.citizenship || "").trim().toLowerCase();
+    const dbDob = normalizeDate(appRow.date_of_birth || appRow.dob);
+    const spokenDob = normalizeDate(spoken_answers.dob);
+
+    const matched_fields = {
+      full_name: Boolean(dbName && spokenName && dbName === spokenName),
+      application_ref: Boolean(dbRef && spokenRef && dbRef === spokenRef),
+      citizenship: Boolean(dbCitizenship && spokenCitizenship && dbCitizenship === spokenCitizenship),
+      dob: Boolean(!dbDob || !spokenDob || dbDob === spokenDob),
+    };
+
+    const matchCount = Object.values(matched_fields).filter(Boolean).length;
+    const score = Number((matchCount / 4).toFixed(3));
+    const cleanPass =
+      mode === "interview" &&
+      !force_review &&
+      !appRow.recheck_required &&
+      matched_fields.full_name &&
+      matched_fields.application_ref &&
+      matched_fields.citizenship &&
+      matched_fields.dob;
+
+    const nextInterviewStatus =
+      mode === "qa"
+        ? appRow.interview_status || "not_started"
+        : cleanPass
+          ? "passed"
+          : "needs_review";
+
+    if (session_id) {
+      await supabase
+        .from("niis_interview_sessions")
+        .update({
+          status: "completed",
+          transcript_ref,
+          summary,
+          matched_fields,
+          passed: mode === "interview" ? cleanPass : null,
+          completed_at: new Date().toISOString(),
+        })
+        .eq("id", session_id)
+        .eq("application_id", appRow.id);
+    }
+
+    if (mode === "interview") {
+      const appUpdate = cleanPass
+        ? {
+            interview_status: "passed",
+            interview_completed_at: new Date().toISOString(),
+            interview_match_score: score,
+          }
+        : {
+            interview_status: "needs_review",
+            interview_match_score: score,
+          };
+
+      await supabase
+        .from("niis_applications")
+        .update(appUpdate)
+        .eq("id", appRow.id);
+    }
+
+    let queueRow = null;
+    if (!cleanPass || mode === "qa") {
+      const { data } = await supabase
+        .from("niis_ai_check_queue")
+        .insert({
+          application_id: appRow.id,
+          trigger_source: mode === "qa" ? "single_link_qa_call" : "single_link_interview_mismatch",
+          previous_status: appRow.status,
+          claimed_status: cleanPass ? appRow.status : "interview_needs_review",
+          previous_step: appRow.current_step,
+          claimed_step: appRow.current_step,
+          status: "pending",
+        })
+        .select("*")
+        .single();
+      queueRow = data || null;
+    }
+
+    return res.json({
+      ok: true,
+      passed: cleanPass,
+      interview_status: nextInterviewStatus,
+      matchScore: score,
+      matched_fields,
+      queuedForAdmin: Boolean(queueRow),
+      queueRow,
+    });
+  } catch (err) {
+    console.error("call/complete error:", err);
+    return res.status(500).json({ ok: false, error: "Failed to complete call." });
   }
 });
 
