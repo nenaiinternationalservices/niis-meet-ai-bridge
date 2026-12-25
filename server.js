@@ -82,7 +82,7 @@ app.get("/health", (req, res) => {
     hasGeminiKey: Boolean(GEMINI_API_KEY),
     geminiModel: GEMINI_MODEL,
     authEnabled: Boolean(BRIDGE_API_KEY),
-    verifyField: "application_ref",
+    verifyField: "application_ref (fallback: passport_number / email_id)",
   });
 });
 
@@ -96,14 +96,14 @@ app.post("/verify-applicant", requireBridgeAuth, rateLimit(30), async (req, res)
     if (!application_id || !verification_code) {
       return res.status(400).json({
         ok: false,
-        error: "application_id and verification_code (application_ref) are required",
+        error: "application_id and verification_code are required",
       });
     }
 
     const { data, error } = await supabase
       .from("niis_applications")
       .select(
-        "id, application_ref, status, current_step, biometric_number, locked_by_admin, admin_lock_reason, recheck_required, needs_physical_agent"
+        "id, application_ref, passport_number, email_id, status, current_step, biometric_number, locked_by_admin, admin_lock_reason, recheck_required, needs_physical_agent"
       )
       .eq("id", application_id)
       .single();
@@ -116,11 +116,33 @@ app.post("/verify-applicant", requireBridgeAuth, rateLimit(30), async (req, res)
       });
     }
 
+    const codeLower = verification_code.toLowerCase();
     const expectedRef = String(data.application_ref || "").trim().toLowerCase();
-    if (!expectedRef || expectedRef !== verification_code.toLowerCase()) {
+    const expectedPassport = String(data.passport_number || "").trim().toLowerCase();
+    const expectedEmail = String(data.email_id || "").trim().toLowerCase();
+
+    let verified = false;
+    let matchedBy = null;
+
+    if (expectedRef) {
+      verified = codeLower === expectedRef;
+      if (verified) matchedBy = "application_ref";
+    } else {
+      if (expectedPassport && codeLower === expectedPassport) {
+        verified = true;
+        matchedBy = "passport_number";
+      } else if (expectedEmail && codeLower === expectedEmail) {
+        verified = true;
+        matchedBy = "email_id";
+      }
+    }
+
+    if (!verified) {
       return res.status(403).json({
         ok: false,
-        error: "Verification code does not match application_ref",
+        error: expectedRef
+          ? "Verification code does not match application_ref"
+          : "application_ref is not set; enter matching passport_number or email_id",
       });
     }
 
@@ -129,6 +151,7 @@ app.post("/verify-applicant", requireBridgeAuth, rateLimit(30), async (req, res)
     return res.json({
       ok: true,
       verified: true,
+      matchedBy,
       meetUrl: MEET_URL,
       skipBiometric,
       application: {
